@@ -22,4 +22,7 @@ config LARGE_THROUGHPUT_CLIENT
     default y
     depends on SAMPLE_SUPPORT_SLE_SPEED_CLIENT_SAMPLE
 
+config SAMPLE_SUPPORT_SLE_SENSOR_CLIENT_SAMPLE
+    bool "Support SLE Sensor Client Sample (SHT30+MQ-135, Node 2)."
+
 endchoice

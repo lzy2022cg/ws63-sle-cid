@@ -5,11 +5,12 @@
  */
 #include "app_init.h"
 #include "systick.h"
-#include "tcxo.h"
 #include "los_memory.h"
 #include "securec.h"
 #include "soc_osal.h"
 #include "common_def.h"
+#include "gpio.h"
+#include "pinctrl.h"
 
 #include "sle_device_discovery.h"
 #include "sle_connection_manager.h"
@@ -32,18 +33,27 @@
 #define SPEED_DEFAULT_SCAN_INTERVAL 400
 #define SPEED_DEFAULT_SCAN_WINDOW 20
 
+/* 外接ULN2003驱动板: IN1->GPIO_14, IN2->GPIO_13, IN3->GPIO_12, IN4->GPIO_11 */
+#define MOTOR_IN1             GPIO_14
+#define MOTOR_IN2             GPIO_13
+#define MOTOR_IN3             GPIO_12
+#define MOTOR_IN4             GPIO_11
+#define STEPS_PER_REV         2048        /* 28BYJ-48 full-step, 360° */
+#define STEP_DELAY_MS         2
+#define MOTOR_TASK_PRIO       27
+#define MOTOR_TASK_STACK_SIZE 0x800
+
 static int g_recv_pkt_num = 0;
-static uint64_t g_count_before_get_us;
-static uint64_t g_count_after_get_us;
 
 #ifdef CONFIG_LARGE_THROUGHPUT_CLIENT
 #define RECV_PKT_CNT 1000
 #else
 #define RECV_PKT_CNT 1
 #endif
-#define RSSI_AVG_COUNT 10
-static int g_rssi_sum = 0;
-static int g_rssi_number = 0;
+
+static osal_semaphore    g_motor_sem;
+static volatile uint8_t  g_motor_dir   = 0;
+static volatile uint16_t g_motor_steps = 0;
 
 static sle_announce_seek_callbacks_t g_seek_cbk = {0};
 static sle_connection_callbacks_t    g_connect_cbk = {0};
@@ -51,6 +61,7 @@ static ssapc_callbacks_t             g_ssapc_cbk = {0};
 static sle_addr_t                    g_remote_addr = {0};
 static uint16_t                      g_conn_id = 0;
 static ssapc_find_service_result_t   g_find_service_result = {0};
+static uint16_t                      g_property_hdl = 0;
 
 void sle_speed_connect_param_init(void)
 {
@@ -118,49 +129,76 @@ void sle_sample_seek_result_info_cbk(sle_seek_result_info_t *seek_result_data)
     }
 }
 
-static uint32_t get_float_int(float in)
+
+/* 4-step full-step sequence: IN1 IN2 IN3 IN4 */
+static const gpio_level_t g_step_tbl[4][4] = {
+    {GPIO_LEVEL_HIGH, GPIO_LEVEL_LOW,  GPIO_LEVEL_LOW,  GPIO_LEVEL_LOW},
+    {GPIO_LEVEL_LOW,  GPIO_LEVEL_HIGH, GPIO_LEVEL_LOW,  GPIO_LEVEL_LOW},
+    {GPIO_LEVEL_LOW,  GPIO_LEVEL_LOW,  GPIO_LEVEL_HIGH, GPIO_LEVEL_LOW},
+    {GPIO_LEVEL_LOW,  GPIO_LEVEL_LOW,  GPIO_LEVEL_LOW,  GPIO_LEVEL_HIGH},
+};
+
+static void stepper_init(void)
 {
-    return (uint32_t)(((uint64_t)(in * SLE_SPEED_HUNDRED)) / SLE_SPEED_HUNDRED);
+    uapi_pin_set_mode(MOTOR_IN1, HAL_PIO_FUNC_GPIO);
+    uapi_pin_set_mode(MOTOR_IN2, HAL_PIO_FUNC_GPIO);
+    uapi_pin_set_mode(MOTOR_IN3, HAL_PIO_FUNC_GPIO);
+    uapi_pin_set_mode(MOTOR_IN4, HAL_PIO_FUNC_GPIO);
+    uapi_gpio_set_dir(MOTOR_IN1, GPIO_DIRECTION_OUTPUT);
+    uapi_gpio_set_dir(MOTOR_IN2, GPIO_DIRECTION_OUTPUT);
+    uapi_gpio_set_dir(MOTOR_IN3, GPIO_DIRECTION_OUTPUT);
+    uapi_gpio_set_dir(MOTOR_IN4, GPIO_DIRECTION_OUTPUT);
+    uapi_gpio_set_val(MOTOR_IN1, GPIO_LEVEL_LOW);
+    uapi_gpio_set_val(MOTOR_IN2, GPIO_LEVEL_LOW);
+    uapi_gpio_set_val(MOTOR_IN3, GPIO_LEVEL_LOW);
+    uapi_gpio_set_val(MOTOR_IN4, GPIO_LEVEL_LOW);
 }
 
-static uint32_t get_float_dec(float in)
+static void stepper_run(uint8_t dir, uint16_t steps)
 {
-    return (uint32_t)(((uint64_t)(in * SLE_SPEED_HUNDRED)) % SLE_SPEED_HUNDRED);
+    for (uint16_t i = 0; i < steps; i++) {
+        int idx = (dir == 0x01) ? (int)(i % 4) : (3 - (int)(i % 4));
+        uapi_gpio_set_val(MOTOR_IN1, g_step_tbl[idx][0]);
+        uapi_gpio_set_val(MOTOR_IN2, g_step_tbl[idx][1]);
+        uapi_gpio_set_val(MOTOR_IN3, g_step_tbl[idx][2]);
+        uapi_gpio_set_val(MOTOR_IN4, g_step_tbl[idx][3]);
+        osal_msleep(STEP_DELAY_MS);
+    }
+    uapi_gpio_set_val(MOTOR_IN1, GPIO_LEVEL_LOW);
+    uapi_gpio_set_val(MOTOR_IN2, GPIO_LEVEL_LOW);
+    uapi_gpio_set_val(MOTOR_IN3, GPIO_LEVEL_LOW);
+    uapi_gpio_set_val(MOTOR_IN4, GPIO_LEVEL_LOW);
+}
+
+static int motor_task(const char *arg)
+{
+    unused(arg);
+    stepper_init();
+    while (1) {
+        osal_sem_down(&g_motor_sem);
+        stepper_run(g_motor_dir, g_motor_steps);
+    }
+    return 0;
 }
 
 static void sle_speed_notification_cb(uint8_t client_id, uint16_t conn_id, ssapc_handle_value_t *data,
     errcode_t status)
 {
     unused(client_id);
+    unused(conn_id);
     unused(status);
+    if (data == NULL || data->data == NULL || data->data_len < 4) { return; }
 
-    if ((g_recv_pkt_num % RSSI_AVG_COUNT) == 0) {
-        sle_read_remote_device_rssi(conn_id); // 用于统计rssi均值
-    }
-    if (g_recv_pkt_num == 0) {
-        g_count_before_get_us = uapi_tcxo_get_us();
-    } else if (g_recv_pkt_num == RECV_PKT_CNT) {
-        g_count_after_get_us = uapi_tcxo_get_us();
-        printf("g_count_after_get_us = %llu, g_count_before_get_us = %llu, data_len = %d\r\n",
-            g_count_after_get_us, g_count_before_get_us, data->data_len);
-        float time = (float)(g_count_after_get_us - g_count_before_get_us) / 1000000.0;  /* 1s = 1000000.0us */
-        printf("time = %d.%d s\r\n", get_float_int(time), get_float_dec(time));
-        uint16_t len = data->data_len;
-        float speed = len * RECV_PKT_CNT * 8 / time;  /* 1B = 8bits */
-        printf("speed = %d.%d bps\r\n", get_float_int(speed), get_float_dec(speed));
-        g_recv_pkt_num = 0;
-        g_count_before_get_us = g_count_after_get_us;
-    }
-    g_recv_pkt_num++;
+    /* 电机命令：[0x01, dir, steps_h, steps_l] */
+    g_motor_dir   = data->data[1];
+    g_motor_steps = ((uint16_t)data->data[2] << 8) | data->data[3];
+    osal_sem_up(&g_motor_sem);
 }
 
 static void sle_speed_indication_cb(uint8_t client_id, uint16_t conn_id, ssapc_handle_value_t *data,
     errcode_t status)
 {
-    unused(status);
-    unused(conn_id);
-    unused(client_id);
-    osal_printk("\n sle_speed_indication_cb sle uart recived data : %s\r\n", data->data);
+    unused(client_id); unused(conn_id); unused(data); unused(status);
 }
 
 void sle_sample_seek_cbk_register(void)
@@ -174,10 +212,7 @@ void sle_sample_seek_cbk_register(void)
 void sle_sample_connect_state_changed_cbk(uint16_t conn_id, const sle_addr_t *addr,
     sle_acb_state_t conn_state, sle_pair_state_t pair_state, sle_disc_reason_t disc_reason)
 {
-    osal_printk("[ssap client] conn state changed conn_id:%d, addr:0x%02x:**:**:0x%02x:0x%02x\n",
-        conn_id, addr->addr[0], addr->addr[4], addr->addr[5]); /* 0 4 5: addr index */
-    osal_printk("[ssap client] conn state changed disc_reason:0x%x, pair_state:0x%x, conn_state:0x%x\n",
-        disc_reason, pair_state, conn_state);
+    unused(addr); unused(disc_reason);
     if (conn_state == SLE_ACB_STATE_CONNECTED) {
         if (pair_state == SLE_PAIR_NONE) {
             sle_pair_remote_device(&g_remote_addr);
@@ -192,21 +227,15 @@ void sle_sample_connect_state_changed_cbk(uint16_t conn_id, const sle_addr_t *ad
 void sle_sample_auth_complete_cbk(uint16_t conn_id, const sle_addr_t *addr, errcode_t status,
     const sle_auth_info_evt_t* evt)
 {
-    unused(conn_id);
-    unused(evt);
-    osal_printk("[speed server] auth cmp:0x%x\r\n", status);
-    if (status == ERRCODE_SLE_SUCCESS) {
-        return;
-    }
-    osal_printk("[speed server] auth failed, remove pair and restart scan\r\n");
+    unused(conn_id); unused(evt);
+    if (status == ERRCODE_SLE_SUCCESS) { return; }
     sle_remove_paired_remote_device(addr);
     sle_start_scan();
 }
 
 void sle_sample_pair_complete_cbk(uint16_t conn_id, const sle_addr_t *addr, errcode_t status)
 {
-    osal_printk("[ssap client] pair complete conn_id:%d, addr:0x%02x:**:**:0x%02x:0x%02x, status:0x%x\n",
-        conn_id, addr->addr[0], addr->addr[4], addr->addr[5], status); /* 0 4 5: addr index */
+    unused(conn_id);
     if (status == ERRCODE_SLE_SUCCESS) {
         ssap_exchange_info_t info = {0};
         info.mtu_size = SLE_MTU_SIZE_DEFAULT;
@@ -214,36 +243,23 @@ void sle_sample_pair_complete_cbk(uint16_t conn_id, const sle_addr_t *addr, errc
         ssapc_exchange_info_req(1, g_conn_id, &info);
         return;
     }
-    osal_printk("[speed server] pair failed, remove pair and restart scan\r\n");
     sle_remove_paired_remote_device(addr);
     sle_start_scan();
 }
 
 void sle_sample_update_cbk(uint16_t conn_id, errcode_t status, const sle_connection_param_update_evt_t *param)
 {
-    unused(status);
-    osal_printk("[ssap client] updat state changed conn_id:%d, interval = 0x%02x\n", conn_id, param->interval);
+    unused(conn_id); unused(status); unused(param);
 }
 
 void sle_sample_update_req_cbk(uint16_t conn_id, errcode_t status, const sle_connection_param_update_req_t *param)
 {
-    unused(conn_id);
-    unused(status);
-    osal_printk("[ssap client] sle_sample_update_req_cbk interval_min = 0x%02x, interval_max = 0x%02x\n",
-        param->interval_min, param->interval_max);
+    unused(conn_id); unused(status); unused(param);
 }
 
 void sle_sample_read_rssi_cbk(uint16_t conn_id, int8_t rssi, errcode_t status)
 {
-    unused(conn_id);
-    unused(status);
-    g_rssi_sum = g_rssi_sum + rssi;
-    g_rssi_number++;
-    if (g_rssi_number == RSSI_AVG_COUNT) {
-        osal_printk("rssi average = %d dbm\r\n", g_rssi_sum / g_rssi_number);
-        g_rssi_sum = 0;
-        g_rssi_number = 0;
-    }
+    unused(conn_id); unused(rssi); unused(status);
 }
 
 void sle_sample_connect_cbk_register(void)
@@ -259,10 +275,7 @@ void sle_sample_connect_cbk_register(void)
 void sle_sample_exchange_info_cbk(uint8_t client_id, uint16_t conn_id, ssap_exchange_info_t *param,
     errcode_t status)
 {
-    osal_printk("[ssap client] pair complete client id:%d status:%d\n", client_id, status);
-    osal_printk("[ssap client] exchange mtu, mtu size: %d, version: %d.\n",
-        param->mtu_size, param->version);
-
+    unused(client_id); unused(param); unused(status);
     ssapc_find_structure_param_t find_param = {0};
     find_param.type = SSAP_FIND_TYPE_PRIMARY_SERVICE;
     find_param.start_hdl = 1;
@@ -273,89 +286,51 @@ void sle_sample_exchange_info_cbk(uint8_t client_id, uint16_t conn_id, ssap_exch
 void sle_sample_find_structure_cbk(uint8_t client_id, uint16_t conn_id, ssapc_find_service_result_t *service,
     errcode_t status)
 {
-    osal_printk("[ssap client] find structure cbk client: %d conn_id:%d status: %d \n",
-        client_id, conn_id, status);
-    osal_printk("[ssap client] find structure start_hdl:[0x%02x], end_hdl:[0x%02x], uuid len:%d\r\n",
-        service->start_hdl, service->end_hdl, service->uuid.len);
-    if (service->uuid.len == UUID_16BIT_LEN) {
-        osal_printk("[ssap client] structure uuid:[0x%02x][0x%02x]\r\n",
-            service->uuid.uuid[14], service->uuid.uuid[15]); /* 14 15: uuid index */
-    } else {
-        for (uint8_t idx = 0; idx < UUID_128BIT_LEN; idx++) {
-            osal_printk("[ssap client] structure uuid[%d]:[0x%02x]\r\n", idx, service->uuid.uuid[idx]);
-        }
-    }
+    unused(client_id); unused(conn_id); unused(status);
     g_find_service_result.start_hdl = service->start_hdl;
     g_find_service_result.end_hdl = service->end_hdl;
-    if (memcpy_s(&g_find_service_result.uuid, sizeof(sle_uuid_t), &service->uuid, sizeof(sle_uuid_t)) != EOK) {
-        osal_printk("[ssap client] find structure mem cpy failed");
-        return;
-    }
+    (void)memcpy_s(&g_find_service_result.uuid, sizeof(sle_uuid_t), &service->uuid, sizeof(sle_uuid_t));
 }
 
 void sle_sample_find_structure_cmp_cbk(uint8_t client_id, uint16_t conn_id,
     ssapc_find_structure_result_t *structure_result, errcode_t status)
 {
-    osal_printk("[ssap client] find structure cmp cbk client id:%d status:%d type:%d uuid len:%d \r\n",
-        client_id, status, structure_result->type, structure_result->uuid.len);
-    if (structure_result->uuid.len == UUID_16BIT_LEN) {
-        osal_printk("[ssap client] find structure cmp cbk structure uuid:[0x%02x][0x%02x]\r\n",
-            structure_result->uuid.uuid[14], structure_result->uuid.uuid[15]); /* 14 15: uuid index */
+    unused(client_id); unused(structure_result); unused(status);
+    if (g_property_hdl == 0) {
+        ssapc_find_structure_param_t fp = {0};
+        fp.type      = SSAP_FIND_TYPE_PROPERTY;
+        fp.start_hdl = g_find_service_result.start_hdl;
+        fp.end_hdl   = g_find_service_result.end_hdl;
+        ssapc_find_structure(0, conn_id, &fp);
     } else {
-        for (uint8_t idx = 0; idx < UUID_128BIT_LEN; idx++) {
-            osal_printk("[ssap client] find structure cmp cbk structure uuid[%d]:[0x%02x]\r\n", idx,
-                structure_result->uuid.uuid[idx]);
-        }
+        uint8_t data[] = {0x11, 0x22, 0x33, 0x44};
+        ssapc_write_param_t param = {0};
+        param.handle   = g_property_hdl;
+        param.type     = SSAP_PROPERTY_TYPE_VALUE;
+        param.data_len = sizeof(data);
+        param.data     = data;
+        ssapc_write_req(0, conn_id, &param);
     }
-    uint8_t data[] = {0x11, 0x22, 0x33, 0x44};
-    uint8_t len = sizeof(data);
-    ssapc_write_param_t param = {0};
-    param.handle = g_find_service_result.start_hdl;
-    param.type = SSAP_PROPERTY_TYPE_VALUE;
-    param.data_len = len;
-    param.data = data;
-    ssapc_write_req(0, conn_id, &param);
 }
 
 void sle_sample_find_property_cbk(uint8_t client_id, uint16_t conn_id,
     ssapc_find_property_result_t *property, errcode_t status)
 {
-    osal_printk("[ssap client] find property cbk, client id: %d, conn id: %d, operate ind: %d, "
-        "descriptors count: %d status:%d.\n", client_id, conn_id, property->operate_indication,
-        property->descriptors_count, status);
-    for (uint16_t idx = 0; idx < property->descriptors_count; idx++) {
-        osal_printk("[ssap client] find property cbk, descriptors type [%d]: 0x%02x.\n",
-            idx, property->descriptors_type[idx]);
-    }
-    if (property->uuid.len == UUID_16BIT_LEN) {
-        osal_printk("[ssap client] find property cbk, uuid: 0x%02x %02x.\n",
-            property->uuid.uuid[14], property->uuid.uuid[15]); /* 14 15: uuid index */
-    } else if (property->uuid.len == UUID_128BIT_LEN) {
-        for (uint16_t idx = 0; idx < UUID_128BIT_LEN; idx++) {
-            osal_printk("[ssap client] find property cbk, uuid [%d]: 0x%02x.\n",
-                idx, property->uuid.uuid[idx]);
-        }
-    }
+    unused(client_id); unused(conn_id); unused(status);
+    if (property != NULL) { g_property_hdl = property->handle; }
 }
 
 void sle_sample_write_cfm_cbk(uint8_t client_id, uint16_t conn_id, ssapc_write_result_t *write_result,
     errcode_t status)
 {
-    osal_printk("[ssap client] write cfm cbk, client id: %d status:%d.\n", client_id, status);
-    // server端在接收到read_req消息后，会创建一个发包线程
+    unused(client_id); unused(status);
     ssapc_read_req(0, conn_id, write_result->handle, write_result->type);
 }
 
 void sle_sample_read_cfm_cbk(uint8_t client_id, uint16_t conn_id, ssapc_handle_value_t *read_data,
     errcode_t status)
 {
-    osal_printk("[ssap client] read cfm cbk client id: %d conn id: %d status: %d\n",
-        client_id, conn_id, status);
-    osal_printk("[ssap client] read cfm cbk handle: %d, type: %d , len: %d\n",
-        read_data->handle, read_data->type, read_data->data_len);
-    for (uint16_t idx = 0; idx < read_data->data_len; idx++) {
-        osal_printk("[ssap client] read cfm cbk[%d] 0x%02x\r\n", idx, read_data->data[idx]);
-    }
+    unused(client_id); unused(conn_id); unused(read_data); unused(status);
 }
 
 void sle_sample_ssapc_cbk_register(ssapc_notification_callback notification_cb,
@@ -393,11 +368,17 @@ int sle_speed_init(void)
 #define SLE_SPEED_STACK_SIZE 0x2000
 static void sle_speed_entry(void)
 {
+    osal_sem_init(&g_motor_sem, 0);
     osal_task *task_handle = NULL;
     osal_kthread_lock();
     task_handle = osal_kthread_create((osal_kthread_handler)sle_speed_init, 0, "ThroughputTask", SLE_SPEED_STACK_SIZE);
     if (task_handle != NULL) {
         osal_kthread_set_priority(task_handle, SLE_SPEED_TASK_PRIO);
+        osal_kfree(task_handle);
+    }
+    task_handle = osal_kthread_create((osal_kthread_handler)motor_task, 0, "MotorTask", MOTOR_TASK_STACK_SIZE);
+    if (task_handle != NULL) {
+        osal_kthread_set_priority(task_handle, MOTOR_TASK_PRIO);
         osal_kfree(task_handle);
     }
     osal_kthread_unlock();
